@@ -9,6 +9,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Debug, Clone, Copy)]
+pub struct AnthropicSseStreamOptions {
+    pub emit_reasoning_as_thinking: bool,
+}
+
+impl Default for AnthropicSseStreamOptions {
+    fn default() -> Self {
+        Self {
+            emit_reasoning_as_thinking: true,
+        }
+    }
+}
+
 /// OpenAI 流式响应数据结构
 #[derive(Debug, Deserialize)]
 struct OpenAIStreamChunk {
@@ -144,8 +157,16 @@ fn build_message_delta_event(stop_reason: Option<String>, usage_json: Option<Val
 }
 
 /// 创建 Anthropic SSE 流
+#[cfg(test)]
 pub fn create_anthropic_sse_stream<E: std::error::Error + Send + 'static>(
     stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+    create_anthropic_sse_stream_with_options(stream, AnthropicSseStreamOptions::default())
+}
+
+pub fn create_anthropic_sse_stream_with_options<E: std::error::Error + Send + 'static>(
+    stream: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+    options: AnthropicSseStreamOptions,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
         let mut buffer = String::new();
@@ -266,45 +287,51 @@ pub fn create_anthropic_sse_stream<E: std::error::Error + Send + 'static>(
 
                                         // 处理 reasoning（thinking）
                                         if let Some(reasoning) = &choice.delta.reasoning {
-                                            if current_non_tool_block_type != Some("thinking") {
-                                                if let Some(index) = current_non_tool_block_index.take() {
+                                            if options.emit_reasoning_as_thinking {
+                                                if current_non_tool_block_type != Some("thinking") {
+                                                    if let Some(index) = current_non_tool_block_index.take() {
+                                                        let event = json!({
+                                                            "type": "content_block_stop",
+                                                            "index": index
+                                                        });
+                                                        let sse_data = format!("event: content_block_stop\ndata: {}\n\n",
+                                                            serde_json::to_string(&event).unwrap_or_default());
+                                                        yield Ok(Bytes::from(sse_data));
+                                                    }
+                                                    let index = next_content_index;
+                                                    next_content_index += 1;
                                                     let event = json!({
-                                                        "type": "content_block_stop",
-                                                        "index": index
+                                                        "type": "content_block_start",
+                                                        "index": index,
+                                                        "content_block": {
+                                                            "type": "thinking",
+                                                            "thinking": ""
+                                                        }
                                                     });
-                                                    let sse_data = format!("event: content_block_stop\ndata: {}\n\n",
+                                                    let sse_data = format!("event: content_block_start\ndata: {}\n\n",
+                                                        serde_json::to_string(&event).unwrap_or_default());
+                                                    yield Ok(Bytes::from(sse_data));
+                                                    current_non_tool_block_type = Some("thinking");
+                                                    current_non_tool_block_index = Some(index);
+                                                }
+
+                                                if let Some(index) = current_non_tool_block_index {
+                                                    let event = json!({
+                                                        "type": "content_block_delta",
+                                                        "index": index,
+                                                        "delta": {
+                                                            "type": "thinking_delta",
+                                                            "thinking": reasoning
+                                                        }
+                                                    });
+                                                    let sse_data = format!("event: content_block_delta\ndata: {}\n\n",
                                                         serde_json::to_string(&event).unwrap_or_default());
                                                     yield Ok(Bytes::from(sse_data));
                                                 }
-                                                let index = next_content_index;
-                                                next_content_index += 1;
-                                                let event = json!({
-                                                    "type": "content_block_start",
-                                                    "index": index,
-                                                    "content_block": {
-                                                        "type": "thinking",
-                                                        "thinking": ""
-                                                    }
-                                                });
-                                                let sse_data = format!("event: content_block_start\ndata: {}\n\n",
-                                                    serde_json::to_string(&event).unwrap_or_default());
-                                                yield Ok(Bytes::from(sse_data));
-                                                current_non_tool_block_type = Some("thinking");
-                                                current_non_tool_block_index = Some(index);
-                                            }
-
-                                            if let Some(index) = current_non_tool_block_index {
-                                                let event = json!({
-                                                    "type": "content_block_delta",
-                                                    "index": index,
-                                                    "delta": {
-                                                        "type": "thinking_delta",
-                                                        "thinking": reasoning
-                                                    }
-                                                });
-                                                let sse_data = format!("event: content_block_delta\ndata: {}\n\n",
-                                                    serde_json::to_string(&event).unwrap_or_default());
-                                                yield Ok(Bytes::from(sse_data));
+                                            } else {
+                                                log::debug!(
+                                                    "[Claude/OpenRouter] Dropping upstream reasoning delta for non-Claude outbound model"
+                                                );
                                             }
                                         }
 
@@ -709,10 +736,17 @@ mod tests {
     use std::collections::HashMap;
 
     async fn collect_anthropic_events(input: &str) -> Vec<Value> {
+        collect_anthropic_events_with_options(input, AnthropicSseStreamOptions::default()).await
+    }
+
+    async fn collect_anthropic_events_with_options(
+        input: &str,
+        options: AnthropicSseStreamOptions,
+    ) -> Vec<Value> {
         let upstream = stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(
             input.as_bytes().to_vec(),
         ))]);
-        let converted = create_anthropic_sse_stream(upstream);
+        let converted = create_anthropic_sse_stream_with_options(upstream, options);
         let chunks: Vec<_> = converted.collect().await;
         let merged = chunks
             .into_iter()
@@ -1052,6 +1086,42 @@ mod tests {
                 .and_then(|v| v.as_u64()),
             Some(100)
         );
+    }
+
+    #[tokio::test]
+    async fn test_streaming_can_drop_reasoning_for_non_claude_outbound_model() {
+        let input = concat!(
+            "data: {\"id\":\"chatcmpl_glm\",\"model\":\"glm-5.2\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Need context.\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_glm\",\"model\":\"glm-5.2\",\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl_glm\",\"model\":\"glm-5.2\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        let events = collect_anthropic_events_with_options(
+            input,
+            AnthropicSseStreamOptions {
+                emit_reasoning_as_thinking: false,
+            },
+        )
+        .await;
+
+        assert!(!events.iter().any(|event| {
+            event
+                .pointer("/content_block/type")
+                .and_then(|v| v.as_str())
+                == Some("thinking")
+                || event.pointer("/delta/type").and_then(|v| v.as_str()) == Some("thinking_delta")
+        }));
+        assert!(events.iter().any(|event| {
+            event
+                .pointer("/content_block/type")
+                .and_then(|v| v.as_str())
+                == Some("text")
+        }));
+        assert!(events.iter().any(|event| {
+            event.pointer("/delta/type").and_then(|v| v.as_str()) == Some("text_delta")
+                && event.pointer("/delta/text").and_then(|v| v.as_str()) == Some("OK")
+        }));
     }
 
     #[tokio::test]

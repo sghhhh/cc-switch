@@ -18,12 +18,13 @@ use super::{
     handler_context::RequestContext,
     providers::{
         codex_chat_common::extract_reasoning_field_text,
-        codex_chat_history::record_responses_sse_stream, get_adapter, get_claude_api_format,
-        streaming::create_anthropic_sse_stream,
+        codex_chat_history::record_responses_sse_stream,
+        get_adapter, get_claude_api_format,
+        streaming::{create_anthropic_sse_stream_with_options, AnthropicSseStreamOptions},
         streaming_codex_chat::create_responses_sse_stream_from_chat_with_context,
         streaming_gemini::create_anthropic_sse_stream_from_gemini,
-        streaming_responses::create_anthropic_sse_stream_from_responses, transform,
-        transform_codex_chat, transform_gemini, transform_responses,
+        streaming_responses::create_anthropic_sse_stream_from_responses,
+        transform, transform_codex_chat, transform_gemini, transform_responses,
     },
     response_processor::{
         create_logged_passthrough_stream, process_response, read_decoded_body,
@@ -274,6 +275,10 @@ fn validate_claude_desktop_gateway_auth(
     Ok(())
 }
 
+fn is_claude_like_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("claude")
+}
+
 /// Claude 格式转换处理（独有逻辑）
 ///
 /// 支持 OpenAI Chat Completions 和 Responses API 两种格式的转换
@@ -329,7 +334,13 @@ async fn handle_claude_transform(
                 tool_schema_hints.clone(),
             )))
         } else {
-            Box::new(Box::pin(create_anthropic_sse_stream(stream)))
+            let outbound_model = ctx.outbound_model.as_deref().unwrap_or(&ctx.request_model);
+            Box::new(Box::pin(create_anthropic_sse_stream_with_options(
+                stream,
+                AnthropicSseStreamOptions {
+                    emit_reasoning_as_thinking: is_claude_like_model(outbound_model),
+                },
+            )))
         };
 
         // 创建使用量收集器；关闭 usage logging 时不要再解析转换后的 SSE。
